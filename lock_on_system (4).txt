@@ -1,0 +1,1795 @@
+-- LocalScript: Custom Mobile Lock On System
+-- Đặt trong: StarterPlayer -> StarterPlayerScripts
+
+local GuiService = game:GetService("GuiService")
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+
+local localPlayer = Players.LocalPlayer
+local playerGui = localPlayer:WaitForChild("PlayerGui")
+
+-- Hằng số cấu hình
+local REFRESH_INTERVAL = 5
+local DRAG_THRESHOLD = 8
+local CAMERA_BIND_NAME = "CustomMobileLockOnCamera"
+local DEFAULT_LOCK_BUTTON_SIZE = 75
+local MIN_LOCK_BUTTON_SIZE = 45
+local MAX_LOCK_BUTTON_SIZE = 130
+local LOCK_BUTTON_SIZE_STEP = 5
+local MODE2_SMOOTH_SPEED = 16
+
+-- Trạng thái hệ thống
+local state = {
+	isUIOpen = true,
+	lockUI = false,            -- Khóa số 1: khóa bảng UI và nút mở/tắt UI
+	lockCircleButton = false,  -- Khóa số 2: khóa vị trí nút tròn Lock On
+	showLockButton = true,     -- Công tắc hiển thị nút tròn Lock On
+	lockMode = 1,              -- 1: Lock On thủ công (cũ), 2: Lock On tự động gần tâm màn hình
+	isLockedOn = false,        -- Trạng thái bật/tắt Lock On
+	isCameraBound = false,     -- Theo dõi trạng thái BindToRenderStep
+	isDestroyed = false,
+	searchQuery = "",
+	lockButtonSize = DEFAULT_LOCK_BUTTON_SIZE, -- Kích thước nút tròn Lock On mặc định 75x75
+	pendingSelectedUserId = nil, -- Người chơi đang được chọn trong danh sách
+	appliedTargetUserId = nil,   -- Mục tiêu đã xác nhận bằng nút Áp dụng (Chế độ 1)
+	appliedTargetLabel = nil,    -- Lưu tên hiển thị để báo khi rời server (Chế độ 1)
+	autoTargetUserId = nil,      -- Mục tiêu tự động gần tâm màn hình (Chế độ 2)
+	autoTargetLabel = nil,       -- Lưu tên hiển thị để báo khi rời server (Chế độ 2)
+}
+
+-- Bảng lưu kết nối để dọn dẹp sạch sẽ
+local connections = {}
+local rowConnections = {}
+local playerCache = {} -- [userId] = { userId, name, displayName }
+local refreshThread = nil
+local toastToken = 0
+local activeHighlight = nil
+local targetCharConn = nil
+local cachedTouchOffset = nil
+local mode2CurrentDir = nil
+
+-- Khai báo trước các hàm dùng chéo
+local showToast
+local setLockOnState
+local renderPlayerList
+local updateAppliedTargetUI
+local updateLockButtonsUI
+local updateModeSwitchUI
+local updateLockOnButtonVisual
+local cleanup
+
+local function addConnection(conn)
+	table.insert(connections, conn)
+	return conn
+end
+
+local function clearRowConnections()
+	for i = #rowConnections, 1, -1 do
+		local conn = rowConnections[i]
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+		rowConnections[i] = nil
+	end
+end
+
+local function getCamera()
+	return Workspace.CurrentCamera
+end
+
+local function formatPlayerLabel(name, displayName)
+	if displayName and displayName ~= "" and displayName ~= name then
+		return string.format("%s (@%s)", displayName, name)
+	end
+	return string.format("%s (@%s)", name, name)
+end
+
+-- ============================================================================
+-- KHỞI TẠO GIAO DIỆN (TỐI ƯU DI ĐỘNG)
+-- ============================================================================
+local existingGui = playerGui:FindFirstChild("CustomMobileLockOnGui")
+if existingGui then
+	existingGui:Destroy()
+end
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "CustomMobileLockOnGui"
+screenGui.ResetOnSpawn = false
+screenGui.IgnoreGuiInset = true
+screenGui.DisplayOrder = 999
+screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+screenGui.Parent = playerGui
+
+-- Thông báo nổi (Toast) không chặn thao tác chạm
+local toastFrame = Instance.new("Frame")
+toastFrame.Name = "ToastBanner"
+toastFrame.AnchorPoint = Vector2.new(0.5, 0)
+toastFrame.Position = UDim2.new(0.5, 0, 0, 54)
+toastFrame.Size = UDim2.fromOffset(280, 36)
+toastFrame.BackgroundColor3 = Color3.fromRGB(22, 26, 36)
+toastFrame.BackgroundTransparency = 0.08
+toastFrame.Visible = false
+toastFrame.Active = false
+toastFrame.Parent = screenGui
+
+local toastCorner = Instance.new("UICorner")
+toastCorner.CornerRadius = UDim.new(0, 8)
+toastCorner.Parent = toastFrame
+
+local toastStroke = Instance.new("UIStroke")
+toastStroke.Color = Color3.fromRGB(255, 180, 70)
+toastStroke.Thickness = 1.5
+toastStroke.Parent = toastFrame
+
+local toastLabel = Instance.new("TextLabel")
+toastLabel.Size = UDim2.fromScale(1, 1)
+toastLabel.BackgroundTransparency = 1
+toastLabel.Font = Enum.Font.GothamMedium
+toastLabel.TextSize = 13
+toastLabel.TextColor3 = Color3.fromRGB(245, 247, 250)
+toastLabel.TextWrapped = true
+toastLabel.Parent = toastFrame
+
+-- Nút nhỏ mở / đóng bảng UI chính
+local toggleUIButton = Instance.new("TextButton")
+toggleUIButton.Name = "ToggleUIButton"
+toggleUIButton.Position = UDim2.fromOffset(16, 62)
+toggleUIButton.Size = UDim2.fromOffset(88, 38)
+toggleUIButton.BackgroundColor3 = Color3.fromRGB(28, 34, 48)
+toggleUIButton.AutoButtonColor = false
+toggleUIButton.Font = Enum.Font.GothamBold
+toggleUIButton.TextSize = 13
+toggleUIButton.TextColor3 = Color3.fromRGB(240, 244, 255)
+toggleUIButton.Text = "Mở/Đóng"
+toggleUIButton.Parent = screenGui
+
+local toggleCorner = Instance.new("UICorner")
+toggleCorner.CornerRadius = UDim.new(0, 10)
+toggleCorner.Parent = toggleUIButton
+
+local toggleStroke = Instance.new("UIStroke")
+toggleStroke.Color = Color3.fromRGB(80, 150, 255)
+toggleStroke.Thickness = 1.5
+toggleStroke.Parent = toggleUIButton
+
+-- Bảng giao diện chính (gọn, không che khuất tầm nhìn)
+local mainPanel = Instance.new("Frame")
+mainPanel.Name = "MainPanel"
+mainPanel.Position = UDim2.fromOffset(16, 108)
+mainPanel.Size = UDim2.fromOffset(292, 404)
+mainPanel.BackgroundColor3 = Color3.fromRGB(18, 22, 31)
+mainPanel.BackgroundTransparency = 0.05
+mainPanel.Active = true
+mainPanel.Visible = state.isUIOpen
+mainPanel.Parent = screenGui
+
+local mainCorner = Instance.new("UICorner")
+mainCorner.CornerRadius = UDim.new(0, 12)
+mainCorner.Parent = mainPanel
+
+local mainStroke = Instance.new("UIStroke")
+mainStroke.Color = Color3.fromRGB(58, 70, 94)
+mainStroke.Thickness = 1.5
+mainStroke.Parent = mainPanel
+
+-- Thanh tiêu đề (Khu vực kéo bảng UI khi Khóa 1 tắt)
+local headerBar = Instance.new("Frame")
+headerBar.Name = "HeaderBar"
+headerBar.Size = UDim2.new(1, 0, 0, 40)
+headerBar.BackgroundColor3 = Color3.fromRGB(26, 32, 45)
+headerBar.Active = true
+headerBar.Parent = mainPanel
+
+local headerCorner = Instance.new("UICorner")
+headerCorner.CornerRadius = UDim.new(0, 12)
+headerCorner.Parent = headerBar
+
+local headerTitle = Instance.new("TextLabel")
+headerTitle.Position = UDim2.fromOffset(12, 0)
+headerTitle.Size = UDim2.new(1, -54, 1, 0)
+headerTitle.BackgroundTransparency = 1
+headerTitle.Font = Enum.Font.GothamBold
+headerTitle.TextSize = 14
+headerTitle.TextXAlignment = Enum.TextXAlignment.Left
+headerTitle.TextColor3 = Color3.fromRGB(240, 244, 255)
+headerTitle.Text = "LOCK ON SYSTEM"
+headerTitle.Parent = headerBar
+
+local closeButton = Instance.new("TextButton")
+closeButton.Name = "CloseButton"
+closeButton.AnchorPoint = Vector2.new(1, 0.5)
+closeButton.Position = UDim2.new(1, -8, 0.5, 0)
+closeButton.Size = UDim2.fromOffset(32, 32)
+closeButton.BackgroundColor3 = Color3.fromRGB(48, 56, 76)
+closeButton.AutoButtonColor = false
+closeButton.Font = Enum.Font.GothamBold
+closeButton.TextSize = 14
+closeButton.TextColor3 = Color3.fromRGB(245, 247, 250)
+closeButton.Text = "X"
+closeButton.Parent = headerBar
+
+local closeCorner = Instance.new("UICorner")
+closeCorner.CornerRadius = UDim.new(0, 8)
+closeCorner.Parent = closeButton
+
+-- Hàng chứa 2 nút khóa độc lập (Khóa số 1 & Khóa số 2)
+local lockRow = Instance.new("Frame")
+lockRow.Position = UDim2.fromOffset(10, 46)
+lockRow.Size = UDim2.new(1, -20, 0, 34)
+lockRow.BackgroundTransparency = 1
+lockRow.Parent = mainPanel
+
+local lockUIButton = Instance.new("TextButton")
+lockUIButton.Name = "LockUIButton"
+lockUIButton.Position = UDim2.fromOffset(0, 0)
+lockUIButton.Size = UDim2.new(0.5, -4, 1, 0)
+lockUIButton.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
+lockUIButton.AutoButtonColor = false
+lockUIButton.Font = Enum.Font.GothamMedium
+lockUIButton.TextSize = 12
+lockUIButton.TextColor3 = Color3.fromRGB(235, 240, 250)
+lockUIButton.Text = "Khóa UI (1): TẮT"
+lockUIButton.Parent = lockRow
+
+local lockUICorner = Instance.new("UICorner")
+lockUICorner.CornerRadius = UDim.new(0, 8)
+lockUICorner.Parent = lockUIButton
+
+local lockCircleButton = Instance.new("TextButton")
+lockCircleButton.Name = "LockCircleButton"
+lockCircleButton.Position = UDim2.new(0.5, 4, 0, 0)
+lockCircleButton.Size = UDim2.new(0.5, -4, 1, 0)
+lockCircleButton.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
+lockCircleButton.AutoButtonColor = false
+lockCircleButton.Font = Enum.Font.GothamMedium
+lockCircleButton.TextSize = 12
+lockCircleButton.TextColor3 = Color3.fromRGB(235, 240, 250)
+lockCircleButton.Text = "Khóa Nút (2): TẮT"
+lockCircleButton.Parent = lockRow
+
+local lockCircleCorner = Instance.new("UICorner")
+lockCircleCorner.CornerRadius = UDim.new(0, 8)
+lockCircleCorner.Parent = lockCircleButton
+
+-- Hàng chứa công tắc hiển thị nút tròn Lock On & nút chuyển đổi chế độ
+local switchRow = Instance.new("Frame")
+switchRow.Position = UDim2.fromOffset(10, 86)
+switchRow.Size = UDim2.new(1, -20, 0, 32)
+switchRow.BackgroundTransparency = 1
+switchRow.Parent = mainPanel
+
+local showLockSwitch = Instance.new("TextButton")
+showLockSwitch.Name = "ShowLockSwitch"
+showLockSwitch.Position = UDim2.fromOffset(0, 0)
+showLockSwitch.Size = UDim2.new(0.58, -4, 1, 0)
+showLockSwitch.BackgroundColor3 = Color3.fromRGB(30, 88, 66)
+showLockSwitch.AutoButtonColor = false
+showLockSwitch.Font = Enum.Font.GothamMedium
+showLockSwitch.TextSize = 11
+showLockSwitch.TextTruncate = Enum.TextTruncate.AtEnd
+showLockSwitch.TextColor3 = Color3.fromRGB(240, 250, 245)
+showLockSwitch.Text = "Nút Lock On: ĐANG HIỆN"
+showLockSwitch.Parent = switchRow
+
+local showSwitchCorner = Instance.new("UICorner")
+showSwitchCorner.CornerRadius = UDim.new(0, 8)
+showSwitchCorner.Parent = showLockSwitch
+
+local modeSwitchButton = Instance.new("TextButton")
+modeSwitchButton.Name = "ModeSwitchButton"
+modeSwitchButton.Position = UDim2.new(0.58, 4, 0, 0)
+modeSwitchButton.Size = UDim2.new(0.42, -4, 1, 0)
+modeSwitchButton.BackgroundColor3 = Color3.fromRGB(45, 95, 175)
+modeSwitchButton.AutoButtonColor = false
+modeSwitchButton.Font = Enum.Font.GothamBold
+modeSwitchButton.TextSize = 12
+modeSwitchButton.TextColor3 = Color3.fromRGB(240, 246, 255)
+modeSwitchButton.Text = "CHẾ ĐỘ: 1"
+modeSwitchButton.Parent = switchRow
+
+local modeSwitchCorner = Instance.new("UICorner")
+modeSwitchCorner.CornerRadius = UDim.new(0, 8)
+modeSwitchCorner.Parent = modeSwitchButton
+
+-- Hiển thị mục tiêu đã áp dụng
+local appliedBanner = Instance.new("Frame")
+appliedBanner.Position = UDim2.fromOffset(10, 124)
+appliedBanner.Size = UDim2.new(1, -20, 0, 30)
+appliedBanner.BackgroundColor3 = Color3.fromRGB(26, 32, 46)
+appliedBanner.Parent = mainPanel
+
+local appliedCorner = Instance.new("UICorner")
+appliedCorner.CornerRadius = UDim.new(0, 8)
+appliedCorner.Parent = appliedBanner
+
+local appliedLabel = Instance.new("TextLabel")
+appliedLabel.Position = UDim2.fromOffset(8, 0)
+appliedLabel.Size = UDim2.new(1, -16, 1, 0)
+appliedLabel.BackgroundTransparency = 1
+appliedLabel.Font = Enum.Font.GothamMedium
+appliedLabel.TextSize = 12
+appliedLabel.TextXAlignment = Enum.TextXAlignment.Left
+appliedLabel.TextTruncate = Enum.TextTruncate.AtEnd
+appliedLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+appliedLabel.Text = "Mục tiêu: Chưa áp dụng"
+appliedLabel.Parent = appliedBanner
+
+-- Điều chỉnh kích thước nút Lock On (mặc định 75x75)
+local sizeControlContainer = Instance.new("Frame")
+sizeControlContainer.Name = "SizeControlContainer"
+sizeControlContainer.Position = UDim2.fromOffset(10, 160)
+sizeControlContainer.Size = UDim2.new(1, -20, 0, 54)
+sizeControlContainer.BackgroundColor3 = Color3.fromRGB(26, 32, 46)
+sizeControlContainer.Parent = mainPanel
+
+local sizeControlCorner = Instance.new("UICorner")
+sizeControlCorner.CornerRadius = UDim.new(0, 8)
+sizeControlCorner.Parent = sizeControlContainer
+
+local sizeTitleLabel = Instance.new("TextLabel")
+sizeTitleLabel.Position = UDim2.fromOffset(8, 3)
+sizeTitleLabel.Size = UDim2.new(0.65, -8, 0, 18)
+sizeTitleLabel.BackgroundTransparency = 1
+sizeTitleLabel.Font = Enum.Font.GothamMedium
+sizeTitleLabel.TextSize = 11
+sizeTitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+sizeTitleLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+sizeTitleLabel.Text = "Kích thước nút Lock On"
+sizeTitleLabel.Parent = sizeControlContainer
+
+local sizeValueLabel = Instance.new("TextLabel")
+sizeValueLabel.Position = UDim2.new(0.65, 0, 0, 3)
+sizeValueLabel.Size = UDim2.new(0.35, -8, 0, 18)
+sizeValueLabel.BackgroundTransparency = 1
+sizeValueLabel.Font = Enum.Font.GothamBold
+sizeValueLabel.TextSize = 11
+sizeValueLabel.TextXAlignment = Enum.TextXAlignment.Right
+sizeValueLabel.TextColor3 = Color3.fromRGB(115, 210, 255)
+sizeValueLabel.Text = string.format("%d × %d", DEFAULT_LOCK_BUTTON_SIZE, DEFAULT_LOCK_BUTTON_SIZE)
+sizeValueLabel.Parent = sizeControlContainer
+
+local sizeMinusButton = Instance.new("TextButton")
+sizeMinusButton.Name = "SizeMinusButton"
+sizeMinusButton.Position = UDim2.fromOffset(8, 24)
+sizeMinusButton.Size = UDim2.fromOffset(26, 24)
+sizeMinusButton.BackgroundColor3 = Color3.fromRGB(40, 49, 68)
+sizeMinusButton.AutoButtonColor = false
+sizeMinusButton.Font = Enum.Font.GothamBold
+sizeMinusButton.TextSize = 15
+sizeMinusButton.TextColor3 = Color3.fromRGB(240, 244, 255)
+sizeMinusButton.Text = "-"
+sizeMinusButton.Parent = sizeControlContainer
+
+local sizeMinusCorner = Instance.new("UICorner")
+sizeMinusCorner.CornerRadius = UDim.new(0, 6)
+sizeMinusCorner.Parent = sizeMinusButton
+
+local sizePlusButton = Instance.new("TextButton")
+sizePlusButton.Name = "SizePlusButton"
+sizePlusButton.AnchorPoint = Vector2.new(1, 0)
+sizePlusButton.Position = UDim2.new(1, -8, 0, 24)
+sizePlusButton.Size = UDim2.fromOffset(26, 24)
+sizePlusButton.BackgroundColor3 = Color3.fromRGB(40, 49, 68)
+sizePlusButton.AutoButtonColor = false
+sizePlusButton.Font = Enum.Font.GothamBold
+sizePlusButton.TextSize = 15
+sizePlusButton.TextColor3 = Color3.fromRGB(240, 244, 255)
+sizePlusButton.Text = "+"
+sizePlusButton.Parent = sizeControlContainer
+
+local sizePlusCorner = Instance.new("UICorner")
+sizePlusCorner.CornerRadius = UDim.new(0, 6)
+sizePlusCorner.Parent = sizePlusButton
+
+local sizeSliderTrack = Instance.new("Frame")
+sizeSliderTrack.Name = "SizeSliderTrack"
+sizeSliderTrack.Position = UDim2.fromOffset(42, 24)
+sizeSliderTrack.Size = UDim2.new(1, -84, 0, 24)
+sizeSliderTrack.BackgroundTransparency = 1
+sizeSliderTrack.Active = true
+sizeSliderTrack.Parent = sizeControlContainer
+
+local sizeSliderBar = Instance.new("Frame")
+sizeSliderBar.AnchorPoint = Vector2.new(0, 0.5)
+sizeSliderBar.Position = UDim2.new(0, 0, 0.5, 0)
+sizeSliderBar.Size = UDim2.new(1, 0, 0, 6)
+sizeSliderBar.BackgroundColor3 = Color3.fromRGB(44, 54, 76)
+sizeSliderBar.Parent = sizeSliderTrack
+
+local sizeSliderBarCorner = Instance.new("UICorner")
+sizeSliderBarCorner.CornerRadius = UDim.new(1, 0)
+sizeSliderBarCorner.Parent = sizeSliderBar
+
+local sizeSliderFill = Instance.new("Frame")
+sizeSliderFill.Size = UDim2.fromScale(0, 1)
+sizeSliderFill.BackgroundColor3 = Color3.fromRGB(64, 185, 255)
+sizeSliderFill.Parent = sizeSliderBar
+
+local sizeSliderFillCorner = Instance.new("UICorner")
+sizeSliderFillCorner.CornerRadius = UDim.new(1, 0)
+sizeSliderFillCorner.Parent = sizeSliderFill
+
+local sizeSliderKnob = Instance.new("Frame")
+sizeSliderKnob.AnchorPoint = Vector2.new(0.5, 0.5)
+sizeSliderKnob.Position = UDim2.new(0, 0, 0.5, 0)
+sizeSliderKnob.Size = UDim2.fromOffset(14, 14)
+sizeSliderKnob.BackgroundColor3 = Color3.fromRGB(240, 246, 255)
+sizeSliderKnob.Parent = sizeSliderTrack
+
+local sizeSliderKnobCorner = Instance.new("UICorner")
+sizeSliderKnobCorner.CornerRadius = UDim.new(1, 0)
+sizeSliderKnobCorner.Parent = sizeSliderKnob
+
+local sizeSliderKnobStroke = Instance.new("UIStroke")
+sizeSliderKnobStroke.Color = Color3.fromRGB(64, 185, 255)
+sizeSliderKnobStroke.Thickness = 1.5
+sizeSliderKnobStroke.Parent = sizeSliderKnob
+
+-- Ô tìm kiếm thông minh
+local searchContainer = Instance.new("Frame")
+searchContainer.Position = UDim2.fromOffset(10, 220)
+searchContainer.Size = UDim2.new(1, -20, 0, 34)
+searchContainer.BackgroundColor3 = Color3.fromRGB(28, 34, 48)
+searchContainer.Parent = mainPanel
+
+local searchCorner = Instance.new("UICorner")
+searchCorner.CornerRadius = UDim.new(0, 8)
+searchCorner.Parent = searchContainer
+
+local searchBox = Instance.new("TextBox")
+searchBox.Name = "SearchBox"
+searchBox.Position = UDim2.fromOffset(10, 0)
+searchBox.Size = UDim2.new(1, -44, 1, 0)
+searchBox.BackgroundTransparency = 1
+searchBox.ClearTextOnFocus = false
+searchBox.Font = Enum.Font.Gotham
+searchBox.TextSize = 13
+searchBox.TextXAlignment = Enum.TextXAlignment.Left
+searchBox.TextColor3 = Color3.fromRGB(245, 247, 250)
+searchBox.PlaceholderColor3 = Color3.fromRGB(130, 145, 170)
+searchBox.PlaceholderText = "Tìm tên người chơi..."
+searchBox.Text = ""
+searchBox.Parent = searchContainer
+
+local clearSearchButton = Instance.new("TextButton")
+clearSearchButton.Name = "ClearSearchButton"
+clearSearchButton.AnchorPoint = Vector2.new(1, 0.5)
+clearSearchButton.Position = UDim2.new(1, -4, 0.5, 0)
+clearSearchButton.Size = UDim2.fromOffset(26, 26)
+clearSearchButton.BackgroundColor3 = Color3.fromRGB(48, 56, 76)
+clearSearchButton.AutoButtonColor = false
+clearSearchButton.Font = Enum.Font.GothamBold
+clearSearchButton.TextSize = 11
+clearSearchButton.TextColor3 = Color3.fromRGB(230, 235, 245)
+clearSearchButton.Text = "X"
+clearSearchButton.Visible = false
+clearSearchButton.Parent = searchContainer
+
+local clearSearchCorner = Instance.new("UICorner")
+clearSearchCorner.CornerRadius = UDim.new(0, 6)
+clearSearchCorner.Parent = clearSearchButton
+
+-- Danh sách người chơi
+local playerListFrame = Instance.new("ScrollingFrame")
+playerListFrame.Name = "PlayerList"
+playerListFrame.Position = UDim2.fromOffset(10, 260)
+playerListFrame.Size = UDim2.new(1, -20, 1, -314)
+playerListFrame.BackgroundColor3 = Color3.fromRGB(14, 18, 26)
+playerListFrame.BorderSizePixel = 0
+playerListFrame.ScrollBarThickness = 4
+playerListFrame.ScrollBarImageColor3 = Color3.fromRGB(95, 120, 165)
+playerListFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+playerListFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+playerListFrame.Parent = mainPanel
+
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 8)
+listCorner.Parent = playerListFrame
+
+local listLayout = Instance.new("UIListLayout")
+listLayout.SortOrder = Enum.SortOrder.LayoutOrder
+listLayout.Padding = UDim.new(0, 5)
+listLayout.Parent = playerListFrame
+
+local listPadding = Instance.new("UIPadding")
+listPadding.PaddingTop = UDim.new(0, 5)
+listPadding.PaddingBottom = UDim.new(0, 5)
+listPadding.PaddingLeft = UDim.new(0, 5)
+listPadding.PaddingRight = UDim.new(0, 5)
+listPadding.Parent = playerListFrame
+
+local emptyListLabel = Instance.new("TextLabel")
+emptyListLabel.Size = UDim2.new(1, 0, 0, 36)
+emptyListLabel.BackgroundTransparency = 1
+emptyListLabel.Font = Enum.Font.Gotham
+emptyListLabel.TextSize = 12
+emptyListLabel.TextColor3 = Color3.fromRGB(145, 158, 180)
+emptyListLabel.Text = "Không tìm thấy người chơi phù hợp"
+emptyListLabel.Visible = false
+emptyListLabel.Parent = playerListFrame
+
+-- Nút Áp dụng mục tiêu riêng biệt
+local applyButton = Instance.new("TextButton")
+applyButton.Name = "ApplyButton"
+applyButton.AnchorPoint = Vector2.new(0, 1)
+applyButton.Position = UDim2.new(0, 10, 1, -10)
+applyButton.Size = UDim2.new(1, -20, 0, 38)
+applyButton.BackgroundColor3 = Color3.fromRGB(45, 118, 235)
+applyButton.AutoButtonColor = false
+applyButton.Font = Enum.Font.GothamBold
+applyButton.TextSize = 14
+applyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+applyButton.Text = "Áp dụng mục tiêu"
+applyButton.Parent = mainPanel
+
+local applyCorner = Instance.new("UICorner")
+applyCorner.CornerRadius = UDim.new(0, 9)
+applyCorner.Parent = applyButton
+
+-- Nút Lock On hình tròn cho di động (mặc định 75x75)
+local lockOnButton = Instance.new("TextButton")
+lockOnButton.Name = "LockOnCircleButton"
+lockOnButton.Size = UDim2.fromOffset(DEFAULT_LOCK_BUTTON_SIZE, DEFAULT_LOCK_BUTTON_SIZE)
+lockOnButton.BackgroundColor3 = Color3.fromRGB(26, 31, 44)
+lockOnButton.AutoButtonColor = false
+lockOnButton.Selectable = false
+lockOnButton.Font = Enum.Font.GothamBold
+lockOnButton.TextSize = 13
+lockOnButton.TextColor3 = Color3.fromRGB(235, 240, 250)
+lockOnButton.Text = "LOCK\nOFF"
+lockOnButton.Visible = state.showLockButton
+lockOnButton.Parent = screenGui
+
+local lockOnCorner = Instance.new("UICorner")
+lockOnCorner.CornerRadius = UDim.new(1, 0)
+lockOnCorner.Parent = lockOnButton
+
+local lockOnStroke = Instance.new("UIStroke")
+lockOnStroke.Color = Color3.fromRGB(100, 118, 150)
+lockOnStroke.Thickness = 2.5
+lockOnStroke.Parent = lockOnButton
+
+-- ============================================================================
+-- HÀM TIỆN ÍCH & GIỚI HẠN MÀN HÌNH
+-- ============================================================================
+local function clampGuiPosition(guiObject, targetX, targetY, overrideSize)
+	local screenSize = screenGui.AbsoluteSize
+	if screenSize.X <= 0 or screenSize.Y <= 0 then
+		return UDim2.fromOffset(targetX, targetY)
+	end
+	local objSize = overrideSize or guiObject.AbsoluteSize
+	local maxX = math.max(0, screenSize.X - objSize.X)
+	local maxY = math.max(0, screenSize.Y - objSize.Y)
+	return UDim2.fromOffset(math.clamp(targetX, 0, maxX), math.clamp(targetY, 0, maxY))
+end
+
+local function positionDefaults()
+	local screenSize = screenGui.AbsoluteSize
+	if screenSize.X > 0 and screenSize.Y > 0 then
+		local panelHeight = math.min(404, math.max(290, screenSize.Y - 110))
+		mainPanel.Size = UDim2.fromOffset(292, panelHeight)
+		local halfBtn = math.floor(state.lockButtonSize * 0.5)
+		lockOnButton.Position = clampGuiPosition(lockOnButton, screenSize.X - state.lockButtonSize - 24, math.floor(screenSize.Y * 0.5) - halfBtn)
+		toggleUIButton.Position = clampGuiPosition(toggleUIButton, toggleUIButton.AbsolutePosition.X, toggleUIButton.AbsolutePosition.Y)
+		mainPanel.Position = clampGuiPosition(mainPanel, mainPanel.AbsolutePosition.X, mainPanel.AbsolutePosition.Y)
+	else
+		lockOnButton.Position = UDim2.fromOffset(300, 200)
+	end
+end
+
+positionDefaults()
+
+addConnection(screenGui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	local screenSize = screenGui.AbsoluteSize
+	if screenSize.X <= 0 or screenSize.Y <= 0 then
+		return
+	end
+	local panelHeight = math.min(404, math.max(290, screenSize.Y - 110))
+	mainPanel.Size = UDim2.fromOffset(292, panelHeight)
+	toggleUIButton.Position = clampGuiPosition(toggleUIButton, toggleUIButton.AbsolutePosition.X, toggleUIButton.AbsolutePosition.Y)
+	mainPanel.Position = clampGuiPosition(mainPanel, mainPanel.AbsolutePosition.X, mainPanel.AbsolutePosition.Y)
+	lockOnButton.Position = clampGuiPosition(lockOnButton, lockOnButton.AbsolutePosition.X, lockOnButton.AbsolutePosition.Y)
+end))
+
+showToast = function(message, accentColor)
+	toastToken = toastToken + 1
+	local currentToken = toastToken
+	toastLabel.Text = message
+	toastStroke.Color = accentColor or Color3.fromRGB(255, 180, 70)
+	toastFrame.Visible = true
+	task.delay(3, function()
+		if not state.isDestroyed and currentToken == toastToken then
+			toastFrame.Visible = false
+		end
+	end)
+end
+
+local function pointInBox(guiObject, px, py)
+	local absPos = guiObject.AbsolutePosition
+	local absSize = guiObject.AbsoluteSize
+	if absSize.X <= 0 or absSize.Y <= 0 then
+		return false
+	end
+	return px >= absPos.X and px <= (absPos.X + absSize.X)
+		and py >= absPos.Y and py <= (absPos.Y + absSize.Y)
+end
+
+local function pointInCircle(guiObject, px, py)
+	local absPos = guiObject.AbsolutePosition
+	local absSize = guiObject.AbsoluteSize
+	if absSize.X <= 0 or absSize.Y <= 0 then
+		return false
+	end
+	local cx = absPos.X + absSize.X * 0.5
+	local cy = absPos.Y + absSize.Y * 0.5
+	local radius = math.min(absSize.X, absSize.Y) * 0.5
+	local dx = px - cx
+	local dy = py - cy
+	return (dx * dx + dy * dy) <= (radius * radius)
+end
+
+-- Tự xác định độ lệch hệ tọa độ thực tế giữa input.Position và AbsolutePosition (tránh sai lệch GuiInset trên Android)
+local function resolveInputCoordOffset(guiObject, input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.MouseMovement then
+		local mouseLoc = UserInputService:GetMouseLocation()
+		return Vector2.new(mouseLoc.X - input.Position.X, mouseLoc.Y - input.Position.Y)
+	end
+
+	if cachedTouchOffset ~= nil then
+		return cachedTouchOffset
+	end
+
+	local inset = GuiService:GetGuiInset()
+	local rawX, rawY = input.Position.X, input.Position.Y
+	local rawIn = pointInBox(guiObject, rawX, rawY)
+	local insetIn = pointInBox(guiObject, rawX + inset.X, rawY + inset.Y)
+
+	if rawIn and not insetIn then
+		cachedTouchOffset = Vector2.zero
+		return Vector2.zero
+	elseif insetIn and not rawIn then
+		cachedTouchOffset = inset
+		return inset
+	end
+
+	return nil
+end
+
+-- Kiểm tra tọa độ chạm có nằm đúng bên trong nút theo hệ tọa độ thực tế
+local function isPointInsideGui(guiObject, rawInputPos, isCircular, coordOffset)
+	if coordOffset ~= nil then
+		local px = rawInputPos.X + coordOffset.X
+		local py = rawInputPos.Y + coordOffset.Y
+		if isCircular then
+			return pointInCircle(guiObject, px, py)
+		end
+		return pointInBox(guiObject, px, py)
+	end
+
+	local inset = GuiService:GetGuiInset()
+	local rawHit = isCircular and pointInCircle(guiObject, rawInputPos.X, rawInputPos.Y) or pointInBox(guiObject, rawInputPos.X, rawInputPos.Y)
+	local insetHit = isCircular and pointInCircle(guiObject, rawInputPos.X + inset.X, rawInputPos.Y + inset.Y) or pointInBox(guiObject, rawInputPos.X + inset.X, rawInputPos.Y + inset.Y)
+	return rawHit or insetHit
+end
+
+local function isActiveInputEnded(inputObj)
+	if not inputObj then
+		return true
+	end
+	local uis = inputObj.UserInputState
+	return uis == Enum.UserInputState.End or uis == Enum.UserInputState.Cancel
+end
+
+-- Cập nhật kích thước nút tròn theo tỷ lệ vuông và giữ nguyên tâm vị trí
+local function updateSizeSliderVisual()
+	local ratio = (state.lockButtonSize - MIN_LOCK_BUTTON_SIZE) / (MAX_LOCK_BUTTON_SIZE - MIN_LOCK_BUTTON_SIZE)
+	ratio = math.clamp(ratio, 0, 1)
+	sizeSliderFill.Size = UDim2.fromScale(ratio, 1)
+	sizeSliderKnob.Position = UDim2.new(ratio, 0, 0.5, 0)
+	sizeValueLabel.Text = string.format("%d × %d", state.lockButtonSize, state.lockButtonSize)
+end
+
+local function setLockButtonSize(newSize)
+	local clamped = math.clamp(math.floor(newSize + 0.5), MIN_LOCK_BUTTON_SIZE, MAX_LOCK_BUTTON_SIZE)
+	local oldSize = lockOnButton.AbsoluteSize
+	local oldPos = lockOnButton.AbsolutePosition
+	if oldSize.X <= 0 or oldSize.Y <= 0 then
+		oldSize = Vector2.new(state.lockButtonSize, state.lockButtonSize)
+		oldPos = Vector2.new(lockOnButton.Position.X.Offset, lockOnButton.Position.Y.Offset)
+	end
+
+	local centerX = oldPos.X - screenGui.AbsolutePosition.X + oldSize.X * 0.5
+	local centerY = oldPos.Y - screenGui.AbsolutePosition.Y + oldSize.Y * 0.5
+
+	state.lockButtonSize = clamped
+	lockOnButton.Size = UDim2.fromOffset(clamped, clamped)
+	lockOnButton.TextSize = math.clamp(math.floor(clamped * 0.17), 10, 18)
+
+	local targetX = math.floor(centerX - clamped * 0.5 + 0.5)
+	local targetY = math.floor(centerY - clamped * 0.5 + 0.5)
+	lockOnButton.Position = clampGuiPosition(lockOnButton, targetX, targetY, Vector2.new(clamped, clamped))
+	updateSizeSliderVisual()
+end
+
+-- Hỗ trợ kéo & chạm chính xác: chỉ kích hoạt khi bắt đầu và kết thúc cùng một ngón tay bên trong nút
+local function makeDraggable(guiObject, dragHandle, isLockedFn, onTapFn, isCircular)
+	local activeInput = nil
+	local activeCoordOffset = nil
+	local startInputPos = nil
+	local startGuiPos = nil
+	local hasDragged = false
+	local leftBounds = false
+
+	local function resetDragState()
+		activeInput = nil
+		activeCoordOffset = nil
+		startInputPos = nil
+		startGuiPos = nil
+		hasDragged = false
+		leftBounds = false
+	end
+
+	local function finishDrag(input, isCancel)
+		if not activeInput then
+			return
+		end
+
+		local coordOffset = activeCoordOffset or resolveInputCoordOffset(dragHandle, input)
+		local endedInside = isPointInsideGui(dragHandle, input.Position, isCircular, coordOffset)
+		local wasDragged = hasDragged
+		local didLeave = leftBounds
+
+		resetDragState()
+
+		if (not isCancel) and (not wasDragged) and (not didLeave) and endedInside and onTapFn and guiObject.Visible then
+			onTapFn()
+		end
+	end
+
+	addConnection(dragHandle.InputBegan:Connect(function(input)
+		local isPointer = (input.UserInputType == Enum.UserInputType.MouseButton1)
+			or (input.UserInputType == Enum.UserInputType.Touch)
+		if not isPointer or not guiObject.Visible then
+			return
+		end
+
+		if activeInput ~= nil then
+			if isActiveInputEnded(activeInput) then
+				resetDragState()
+			else
+				return
+			end
+		end
+
+		local coordOffset = resolveInputCoordOffset(dragHandle, input)
+		if not isPointInsideGui(dragHandle, input.Position, isCircular, coordOffset) then
+			return
+		end
+
+		activeInput = input
+		activeCoordOffset = coordOffset
+		startInputPos = input.Position
+		startGuiPos = guiObject.AbsolutePosition - screenGui.AbsolutePosition
+		hasDragged = false
+		leftBounds = false
+	end))
+
+	addConnection(UserInputService.InputChanged:Connect(function(input)
+		if not activeInput then
+			return
+		end
+
+		if not guiObject.Visible then
+			resetDragState()
+			return
+		end
+
+		if activeInput.UserInputType == Enum.UserInputType.Touch and isActiveInputEnded(activeInput) then
+			finishDrag(activeInput, activeInput.UserInputState == Enum.UserInputState.Cancel)
+			return
+		end
+
+		local isSameTouch = (activeInput.UserInputType == Enum.UserInputType.Touch and input == activeInput)
+		local isMouseMove = (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+		if not isSameTouch and not isMouseMove then
+			return
+		end
+
+		local dx = input.Position.X - startInputPos.X
+		local dy = input.Position.Y - startInputPos.Y
+		if not hasDragged and (dx * dx + dy * dy) >= (DRAG_THRESHOLD * DRAG_THRESHOLD) then
+			hasDragged = true
+		end
+
+		if hasDragged and not isLockedFn() then
+			guiObject.Position = clampGuiPosition(guiObject, startGuiPos.X + dx, startGuiPos.Y + dy)
+		elseif not isPointInsideGui(dragHandle, input.Position, isCircular, activeCoordOffset) then
+			leftBounds = true
+		end
+	end))
+
+	addConnection(dragHandle.InputEnded:Connect(function(input)
+		if not activeInput then
+			return
+		end
+
+		local isSamePointer = (input == activeInput)
+			or (input.UserInputType == activeInput.UserInputType and isActiveInputEnded(activeInput))
+		if not isSamePointer then
+			return
+		end
+
+		if input.UserInputState == Enum.UserInputState.Change then
+			leftBounds = true
+			return
+		end
+
+		finishDrag(input, input.UserInputState == Enum.UserInputState.Cancel)
+	end))
+
+	addConnection(UserInputService.InputEnded:Connect(function(input)
+		if not activeInput then
+			return
+		end
+
+		local isSamePointer = (input == activeInput)
+			or (activeInput.UserInputType == Enum.UserInputType.Touch and input.UserInputType == Enum.UserInputType.Touch and isActiveInputEnded(activeInput))
+			or (activeInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseButton1 and isActiveInputEnded(activeInput))
+		if not isSamePointer then
+			return
+		end
+
+		finishDrag(input, input.UserInputState == Enum.UserInputState.Cancel)
+	end))
+end
+
+-- ============================================================================
+-- CƠ CHẾ CAMERA LOCK ON ĐỘC LẬP
+-- ============================================================================
+local function getTargetPart(character)
+	if not character then
+		return nil, Vector3.zero
+	end
+
+	local hrp = character:FindFirstChild("HumanoidRootPart")
+	if hrp and hrp:IsA("BasePart") then
+		return hrp, Vector3.new(0, 0.75, 0)
+	end
+
+	local upperTorso = character:FindFirstChild("UpperTorso") or character:FindFirstChild("Torso")
+	if upperTorso and upperTorso:IsA("BasePart") then
+		return upperTorso, Vector3.new(0, 0.5, 0)
+	end
+
+	local head = character:FindFirstChild("Head")
+	if head and head:IsA("BasePart") then
+		return head, Vector3.zero
+	end
+
+	if character.PrimaryPart then
+		return character.PrimaryPart, Vector3.zero
+	end
+
+	return nil, Vector3.zero
+end
+
+local function getActiveTargetUserId()
+	if state.lockMode == 2 then
+		return state.autoTargetUserId
+	end
+	return state.appliedTargetUserId
+end
+
+local function handleTargetLeftServer(displayLabel)
+	local leftLabel = displayLabel or state.appliedTargetLabel or "Mục tiêu"
+	if state.lockMode == 1 then
+		setLockOnState(false)
+	end
+	state.appliedTargetUserId = nil
+	state.appliedTargetLabel = nil
+	updateAppliedTargetUI()
+	renderPlayerList()
+	showToast(leftLabel .. " đã rời server!", Color3.fromRGB(255, 95, 95))
+end
+
+local function handleAutoTargetLeftServer(displayLabel)
+	local leftLabel = displayLabel or state.autoTargetLabel or "Mục tiêu"
+	if state.lockMode == 2 then
+		setLockOnState(false)
+	else
+		state.autoTargetUserId = nil
+		state.autoTargetLabel = nil
+		mode2CurrentDir = nil
+	end
+	updateAppliedTargetUI()
+	showToast(leftLabel .. " đã rời server!", Color3.fromRGB(255, 95, 95))
+end
+
+local function findNearestScreenCenterTarget()
+	local camera = getCamera()
+	if not camera then
+		return nil
+	end
+
+	local viewportSize = camera.ViewportSize
+	if viewportSize.X <= 0 or viewportSize.Y <= 0 then
+		return nil
+	end
+
+	local screenCenter = Vector2.new(viewportSize.X * 0.5, viewportSize.Y * 0.5)
+	local bestPlayer = nil
+	local bestDistSq = math.huge
+
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= localPlayer then
+			local targetPart, targetOffset = getTargetPart(player.Character)
+			if targetPart then
+				local worldPos = targetPart.Position + targetOffset
+				local screenPos, onScreen = camera:WorldToViewportPoint(worldPos)
+				if onScreen and screenPos.Z > 0
+					and screenPos.X >= 0 and screenPos.X <= viewportSize.X
+					and screenPos.Y >= 0 and screenPos.Y <= viewportSize.Y then
+					local dx = screenPos.X - screenCenter.X
+					local dy = screenPos.Y - screenCenter.Y
+					local distSq = dx * dx + dy * dy
+					if distSq < bestDistSq then
+						bestDistSq = distSq
+						bestPlayer = player
+					end
+				end
+			end
+		end
+	end
+
+	return bestPlayer
+end
+
+local function clearTargetHighlight()
+	if targetCharConn and targetCharConn.Connected then
+		targetCharConn:Disconnect()
+	end
+	targetCharConn = nil
+
+	if activeHighlight then
+		activeHighlight:Destroy()
+		activeHighlight = nil
+	end
+end
+
+local function attachHighlightToCharacter(character)
+	if not character then
+		if activeHighlight then
+			activeHighlight:Destroy()
+			activeHighlight = nil
+		end
+		return
+	end
+
+	if activeHighlight and activeHighlight.Parent and activeHighlight.Adornee == character then
+		return
+	end
+
+	if activeHighlight then
+		activeHighlight:Destroy()
+		activeHighlight = nil
+	end
+
+	local old = character:FindFirstChild("CustomLockOnTargetHighlight")
+	if old and old:IsA("Highlight") then
+		old:Destroy()
+	end
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "CustomLockOnTargetHighlight"
+	highlight.Adornee = character
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.FillColor = Color3.fromRGB(0, 255, 110)
+	highlight.FillTransparency = 1
+	highlight.OutlineColor = Color3.fromRGB(0, 255, 100)
+	highlight.OutlineTransparency = 0
+	highlight.Enabled = true
+	highlight.Parent = character
+	activeHighlight = highlight
+end
+
+local function syncTargetHighlight()
+	local activeTargetUserId = getActiveTargetUserId()
+	if not state.isLockedOn or not activeTargetUserId then
+		clearTargetHighlight()
+		return
+	end
+
+	local targetPlayer = Players:GetPlayerByUserId(activeTargetUserId)
+	if not targetPlayer then
+		clearTargetHighlight()
+		return
+	end
+
+	if targetCharConn and targetCharConn.Connected then
+		targetCharConn:Disconnect()
+	end
+	targetCharConn = targetPlayer.CharacterAdded:Connect(function(newChar)
+		if state.isLockedOn and getActiveTargetUserId() == targetPlayer.UserId and not state.isDestroyed then
+			attachHighlightToCharacter(newChar)
+		end
+	end)
+
+	attachHighlightToCharacter(targetPlayer.Character)
+end
+
+local function applyHardLockCamera()
+	if not state.isLockedOn or not state.appliedTargetUserId then
+		return
+	end
+
+	-- Xác thực mục tiêu bằng UserId ổn định
+	local targetPlayer = Players:GetPlayerByUserId(state.appliedTargetUserId)
+	if not targetPlayer then
+		handleTargetLeftServer()
+		return
+	end
+
+	local camera = getCamera()
+	if not camera then
+		return
+	end
+
+	-- Nếu mục tiêu đang hồi sinh (chưa có Character), giữ nguyên Lock On chờ nhân vật xuất hiện lại
+	local targetPart, targetOffset = getTargetPart(targetPlayer.Character)
+	if not targetPart then
+		return
+	end
+
+	local targetPos = targetPart.Position + targetOffset
+	local focusPos = camera.Focus.Position
+	local camPos = camera.CFrame.Position
+	local zoomDist = (focusPos - camPos).Magnitude
+
+	local delta = targetPos - focusPos
+	if delta.Magnitude < 0.25 then
+		delta = targetPos - camPos
+		if delta.Magnitude < 0.25 then
+			return
+		end
+	end
+
+	-- Giới hạn góc ngẩng/cúi để camera không bị lật hoặc NaN
+	local rawDir = delta.Unit
+	local horiz = Vector3.new(rawDir.X, 0, rawDir.Z)
+	if horiz.Magnitude < 0.001 then
+		local fallbackHoriz = Vector3.new(camera.CFrame.LookVector.X, 0, camera.CFrame.LookVector.Z)
+		if fallbackHoriz.Magnitude > 0.001 then
+			horiz = fallbackHoriz
+		else
+			horiz = Vector3.new(0, 0, -1)
+		end
+	end
+
+	local clampedY = math.clamp(rawDir.Y, -0.90, 0.90)
+	local horizScale = math.sqrt(math.max(0, 1 - clampedY * clampedY))
+	local desiredDir = (horiz.Unit * horizScale + Vector3.new(0, clampedY, 0)).Unit
+
+	-- Hard Lock tức thì: đặt thẳng hướng camera về mục tiêu, không Lerp/damping để chống trôi khi vuốt
+	if zoomDist < 0.75 then
+		camera.CFrame = CFrame.lookAt(camPos, camPos + desiredDir)
+	else
+		local newCamPos = focusPos - desiredDir * zoomDist
+		camera.CFrame = CFrame.lookAt(newCamPos, focusPos)
+	end
+end
+
+-- Thuật toán camera Chế độ 2: làm mượt vừa phải phụ thuộc deltaTime và chống xung đột vuốt
+local function applySmoothLockCamera(deltaTime)
+	if not state.isLockedOn or state.lockMode ~= 2 or not state.autoTargetUserId then
+		return
+	end
+
+	local targetPlayer = Players:GetPlayerByUserId(state.autoTargetUserId)
+	if not targetPlayer then
+		handleAutoTargetLeftServer()
+		return
+	end
+
+	local camera = getCamera()
+	if not camera then
+		return
+	end
+
+	local targetPart, targetOffset = getTargetPart(targetPlayer.Character)
+	if not targetPart then
+		return
+	end
+
+	local targetPos = targetPart.Position + targetOffset
+	local focusPos = camera.Focus.Position
+	local camPos = camera.CFrame.Position
+	local zoomDist = (focusPos - camPos).Magnitude
+
+	local delta = targetPos - focusPos
+	if delta.Magnitude < 0.25 then
+		delta = targetPos - camPos
+		if delta.Magnitude < 0.25 then
+			return
+		end
+	end
+
+	local rawDir = delta.Unit
+	local horiz = Vector3.new(rawDir.X, 0, rawDir.Z)
+	if horiz.Magnitude < 0.001 then
+		local baseDir = mode2CurrentDir or camera.CFrame.LookVector
+		local fallbackHoriz = Vector3.new(baseDir.X, 0, baseDir.Z)
+		if fallbackHoriz.Magnitude > 0.001 then
+			horiz = fallbackHoriz
+		else
+			horiz = Vector3.new(0, 0, -1)
+		end
+	end
+
+	local clampedY = math.clamp(rawDir.Y, -0.90, 0.90)
+	local horizScale = math.sqrt(math.max(0, 1 - clampedY * clampedY))
+	local desiredDir = (horiz.Unit * horizScale + Vector3.new(0, clampedY, 0)).Unit
+
+	if not mode2CurrentDir then
+		mode2CurrentDir = camera.CFrame.LookVector.Unit
+	end
+
+	local dt = math.clamp(deltaTime or (1 / 60), 0, 0.1)
+	local alpha = 1 - math.exp(-MODE2_SMOOTH_SPEED * dt)
+	local currentRot = CFrame.lookAt(Vector3.zero, mode2CurrentDir)
+	local targetRot = CFrame.lookAt(Vector3.zero, desiredDir)
+	mode2CurrentDir = currentRot:Lerp(targetRot, alpha).LookVector.Unit
+
+	if zoomDist < 0.75 then
+		camera.CFrame = CFrame.lookAt(camPos, camPos + mode2CurrentDir)
+	else
+		local newCamPos = focusPos - mode2CurrentDir * zoomDist
+		camera.CFrame = CFrame.lookAt(newCamPos, focusPos)
+	end
+end
+
+local function onRenderStepCamera(deltaTime)
+	if not state.isLockedOn then
+		return
+	end
+	if state.lockMode == 1 then
+		applyHardLockCamera()
+	elseif state.lockMode == 2 then
+		applySmoothLockCamera(deltaTime)
+	end
+end
+
+local function bindCameraLock()
+	if state.isCameraBound then
+		return
+	end
+	RunService:BindToRenderStep(CAMERA_BIND_NAME, Enum.RenderPriority.Last.Value, onRenderStepCamera)
+	state.isCameraBound = true
+end
+
+local function unbindCameraLock()
+	if not state.isCameraBound then
+		return
+	end
+	RunService:UnbindFromRenderStep(CAMERA_BIND_NAME)
+	state.isCameraBound = false
+end
+
+updateLockOnButtonVisual = function()
+	if state.isLockedOn then
+		lockOnButton.BackgroundColor3 = Color3.fromRGB(18, 92, 118)
+		lockOnStroke.Color = Color3.fromRGB(64, 224, 255)
+		lockOnButton.TextColor3 = Color3.fromRGB(235, 252, 255)
+		lockOnButton.Text = "LOCK\nON"
+	else
+		lockOnButton.BackgroundColor3 = Color3.fromRGB(26, 31, 44)
+		lockOnStroke.Color = Color3.fromRGB(100, 118, 150)
+		lockOnButton.TextColor3 = Color3.fromRGB(235, 240, 250)
+		lockOnButton.Text = "LOCK\nOFF"
+	end
+end
+
+setLockOnState = function(enabled)
+	if enabled then
+		if state.lockMode == 2 then
+			local targetPlayer = findNearestScreenCenterTarget()
+			if not targetPlayer then
+				state.isLockedOn = false
+				state.autoTargetUserId = nil
+				state.autoTargetLabel = nil
+				mode2CurrentDir = nil
+				clearTargetHighlight()
+				unbindCameraLock()
+				updateAppliedTargetUI()
+				updateLockOnButtonVisual()
+				showToast("Không tìm thấy người chơi phù hợp trên màn hình!", Color3.fromRGB(255, 180, 70))
+				return
+			end
+
+			local camera = getCamera()
+			mode2CurrentDir = camera and camera.CFrame.LookVector.Unit or nil
+			state.autoTargetUserId = targetPlayer.UserId
+			state.autoTargetLabel = formatPlayerLabel(targetPlayer.Name, targetPlayer.DisplayName)
+			state.isLockedOn = true
+			syncTargetHighlight()
+			bindCameraLock()
+			updateAppliedTargetUI()
+		else
+			if not state.appliedTargetUserId then
+				showToast("Vui lòng chọn và Áp dụng mục tiêu trước!", Color3.fromRGB(255, 180, 70))
+				state.isLockedOn = false
+				clearTargetHighlight()
+				unbindCameraLock()
+				updateLockOnButtonVisual()
+				return
+			end
+
+			local targetPlayer = Players:GetPlayerByUserId(state.appliedTargetUserId)
+			if not targetPlayer then
+				handleTargetLeftServer()
+				return
+			end
+
+			state.isLockedOn = true
+			syncTargetHighlight()
+			applyHardLockCamera()
+			bindCameraLock()
+		end
+	else
+		state.isLockedOn = false
+		clearTargetHighlight()
+		unbindCameraLock()
+		state.autoTargetUserId = nil
+		state.autoTargetLabel = nil
+		mode2CurrentDir = nil
+		if state.lockMode == 2 then
+			updateAppliedTargetUI()
+		end
+	end
+	updateLockOnButtonVisual()
+end
+
+local function setLockMode(newMode)
+	if newMode ~= 1 and newMode ~= 2 then
+		return
+	end
+	if state.lockMode == newMode then
+		return
+	end
+
+	-- Tắt hoàn toàn Lock On, gỡ Highlight và ngắt điều khiển camera cũ trước khi chuyển chế độ
+	setLockOnState(false)
+	clearTargetHighlight()
+	unbindCameraLock()
+	state.autoTargetUserId = nil
+	state.autoTargetLabel = nil
+	mode2CurrentDir = nil
+
+	state.lockMode = newMode
+	updateModeSwitchUI()
+	updateAppliedTargetUI()
+	updateLockOnButtonVisual()
+end
+
+-- ============================================================================
+-- CẬP NHẬT UI TRẠNG THÁI & DANH SÁCH NGƯỜI CHƠI
+-- ============================================================================
+updateLockButtonsUI = function()
+	if state.lockUI then
+		lockUIButton.BackgroundColor3 = Color3.fromRGB(178, 86, 44)
+		lockUIButton.Text = "Khóa UI (1): BẬT"
+	else
+		lockUIButton.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
+		lockUIButton.Text = "Khóa UI (1): TẮT"
+	end
+
+	if state.lockCircleButton then
+		lockCircleButton.BackgroundColor3 = Color3.fromRGB(178, 86, 44)
+		lockCircleButton.Text = "Khóa Nút (2): BẬT"
+	else
+		lockCircleButton.BackgroundColor3 = Color3.fromRGB(36, 44, 62)
+		lockCircleButton.Text = "Khóa Nút (2): TẮT"
+	end
+end
+
+updateModeSwitchUI = function()
+	if state.lockMode == 2 then
+		modeSwitchButton.BackgroundColor3 = Color3.fromRGB(132, 66, 178)
+		modeSwitchButton.TextColor3 = Color3.fromRGB(248, 242, 255)
+		modeSwitchButton.Text = "CHẾ ĐỘ: 2"
+	else
+		modeSwitchButton.BackgroundColor3 = Color3.fromRGB(45, 95, 175)
+		modeSwitchButton.TextColor3 = Color3.fromRGB(240, 246, 255)
+		modeSwitchButton.Text = "CHẾ ĐỘ: 1"
+	end
+end
+
+updateAppliedTargetUI = function()
+	if state.lockMode == 2 then
+		if state.isLockedOn and state.autoTargetUserId then
+			local targetPlayer = Players:GetPlayerByUserId(state.autoTargetUserId)
+			if targetPlayer then
+				local label = formatPlayerLabel(targetPlayer.Name, targetPlayer.DisplayName)
+				state.autoTargetLabel = label
+				appliedLabel.TextColor3 = Color3.fromRGB(195, 155, 255)
+				appliedLabel.Text = "Tự động: " .. label
+				return
+			end
+		end
+		appliedLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+		appliedLabel.Text = "Tự động: Gần tâm màn hình"
+		return
+	end
+
+	if state.appliedTargetUserId then
+		local targetPlayer = Players:GetPlayerByUserId(state.appliedTargetUserId)
+		if targetPlayer then
+			local label = formatPlayerLabel(targetPlayer.Name, targetPlayer.DisplayName)
+			state.appliedTargetLabel = label
+			appliedLabel.TextColor3 = Color3.fromRGB(115, 230, 175)
+			appliedLabel.Text = "Mục tiêu: " .. label
+			return
+		end
+	end
+
+	appliedLabel.TextColor3 = Color3.fromRGB(185, 200, 225)
+	appliedLabel.Text = "Mục tiêu: Chưa áp dụng"
+end
+
+local function updateApplyButtonVisual()
+	if state.pendingSelectedUserId and playerCache[state.pendingSelectedUserId] then
+		applyButton.BackgroundColor3 = Color3.fromRGB(45, 118, 235)
+		applyButton.TextColor3 = Color3.fromRGB(255, 255, 255)
+	else
+		applyButton.BackgroundColor3 = Color3.fromRGB(48, 56, 74)
+		applyButton.TextColor3 = Color3.fromRGB(165, 178, 200)
+	end
+end
+
+-- Đồng bộ danh sách người chơi từ server, chống trùng lặp theo UserId
+local function syncServerPlayers()
+	local seen = {}
+	for _, player in ipairs(Players:GetPlayers()) do
+		if player ~= localPlayer then
+			local uid = player.UserId
+			seen[uid] = true
+			playerCache[uid] = {
+				userId = uid,
+				name = player.Name,
+				displayName = player.DisplayName,
+			}
+		end
+	end
+
+	for uid, _ in pairs(playerCache) do
+		if not seen[uid] then
+			playerCache[uid] = nil
+			if state.pendingSelectedUserId == uid then
+				state.pendingSelectedUserId = nil
+			end
+		end
+	end
+
+	-- Kiểm tra dự phòng nếu mục tiêu đang hoạt động đã rời server
+	if state.appliedTargetUserId and not Players:GetPlayerByUserId(state.appliedTargetUserId) then
+		if state.lockMode == 1 then
+			handleTargetLeftServer()
+			return
+		else
+			state.appliedTargetUserId = nil
+			state.appliedTargetLabel = nil
+		end
+	end
+
+	if state.lockMode == 2 and state.autoTargetUserId and not Players:GetPlayerByUserId(state.autoTargetUserId) then
+		handleAutoTargetLeftServer()
+		return
+	end
+
+	updateAppliedTargetUI()
+	renderPlayerList()
+end
+
+renderPlayerList = function()
+	clearRowConnections()
+
+	for _, child in ipairs(playerListFrame:GetChildren()) do
+		if child:IsA("TextButton") then
+			child:Destroy()
+		end
+	end
+
+	local query = string.lower(state.searchQuery)
+	local matched = {}
+
+	for _, info in pairs(playerCache) do
+		if query == "" then
+			table.insert(matched, info)
+		else
+			local lowerName = string.lower(info.name)
+			local lowerDisplay = string.lower(info.displayName or "")
+			if string.find(lowerName, query, 1, true) or string.find(lowerDisplay, query, 1, true) then
+				table.insert(matched, info)
+			end
+		end
+	end
+
+	table.sort(matched, function(a, b)
+		local la = string.lower(a.displayName or a.name)
+		local lb = string.lower(b.displayName or b.name)
+		if la == lb then
+			return a.userId < b.userId
+		end
+		return la < lb
+	end)
+
+	emptyListLabel.Visible = (#matched == 0)
+
+	for index, info in ipairs(matched) do
+		local isPending = (state.pendingSelectedUserId == info.userId)
+		local isApplied = (state.appliedTargetUserId == info.userId)
+
+		local rowButton = Instance.new("TextButton")
+		rowButton.Name = "PlayerRow_" .. tostring(info.userId)
+		rowButton.LayoutOrder = index
+		rowButton.Size = UDim2.new(1, 0, 0, 44)
+		rowButton.AutoButtonColor = false
+		rowButton.Text = ""
+		rowButton.Parent = playerListFrame
+
+		if isPending then
+			rowButton.BackgroundColor3 = Color3.fromRGB(42, 82, 148)
+		elseif isApplied then
+			rowButton.BackgroundColor3 = Color3.fromRGB(28, 72, 58)
+		else
+			rowButton.BackgroundColor3 = Color3.fromRGB(24, 30, 42)
+		end
+
+		local rowCorner = Instance.new("UICorner")
+		rowCorner.CornerRadius = UDim.new(0, 7)
+		rowCorner.Parent = rowButton
+
+		local rowStroke = Instance.new("UIStroke")
+		rowStroke.Thickness = 1
+		if isPending then
+			rowStroke.Color = Color3.fromRGB(95, 165, 255)
+		elseif isApplied then
+			rowStroke.Color = Color3.fromRGB(70, 200, 140)
+		else
+			rowStroke.Color = Color3.fromRGB(40, 48, 66)
+		end
+		rowStroke.Parent = rowButton
+
+		local displayText = Instance.new("TextLabel")
+		displayText.Position = UDim2.fromOffset(10, 4)
+		displayText.Size = UDim2.new(1, -20, 0, 18)
+		displayText.BackgroundTransparency = 1
+		displayText.Font = Enum.Font.GothamBold
+		displayText.TextSize = 13
+		displayText.TextXAlignment = Enum.TextXAlignment.Left
+		displayText.TextTruncate = Enum.TextTruncate.AtEnd
+		displayText.TextColor3 = Color3.fromRGB(242, 246, 255)
+		displayText.Text = info.displayName or info.name
+		displayText.Parent = rowButton
+
+		local usernameText = Instance.new("TextLabel")
+		usernameText.Position = UDim2.fromOffset(10, 22)
+		usernameText.Size = UDim2.new(1, -20, 0, 16)
+		usernameText.BackgroundTransparency = 1
+		usernameText.Font = Enum.Font.Gotham
+		usernameText.TextSize = 11
+		usernameText.TextXAlignment = Enum.TextXAlignment.Left
+		usernameText.TextTruncate = Enum.TextTruncate.AtEnd
+		usernameText.TextColor3 = Color3.fromRGB(165, 180, 205)
+		if isApplied then
+			usernameText.Text = "@" .. info.name .. "  •  Đang áp dụng"
+		else
+			usernameText.Text = "@" .. info.name
+		end
+		usernameText.Parent = rowButton
+
+		local conn = rowButton.Activated:Connect(function()
+			state.pendingSelectedUserId = info.userId
+			renderPlayerList()
+		end)
+		table.insert(rowConnections, conn)
+	end
+
+	updateApplyButtonVisual()
+end
+
+-- ============================================================================
+-- GẮN SỰ KIỆN TƯƠNG TÁC UI
+-- ============================================================================
+-- Kéo & nhấn nút mở/đóng UI (chịu ảnh hưởng bởi Khóa số 1)
+makeDraggable(
+	toggleUIButton,
+	toggleUIButton,
+	function()
+		return state.lockUI
+	end,
+	function()
+		-- Đóng/mở UI KHÔNG làm thay đổi trạng thái Lock On
+		state.isUIOpen = not state.isUIOpen
+		mainPanel.Visible = state.isUIOpen
+	end,
+	false
+)
+
+-- Kéo bảng UI qua thanh tiêu đề (chịu ảnh hưởng bởi Khóa số 1)
+makeDraggable(
+	mainPanel,
+	headerBar,
+	function()
+		return state.lockUI
+	end,
+	nil,
+	false
+)
+
+-- Kéo & nhấn nút tròn Lock On (chịu ảnh hưởng bởi Khóa số 2, độc lập Khóa số 1)
+makeDraggable(
+	lockOnButton,
+	lockOnButton,
+	function()
+		return state.lockCircleButton
+	end,
+	function()
+		setLockOnState(not state.isLockedOn)
+	end,
+	true
+)
+
+-- Thanh trượt & nút +/- điều chỉnh kích thước nút tròn Lock On
+do
+	local activeSliderInput = nil
+	local activeSliderOffset = nil
+
+	local function applySliderFromRawX(rawX, coordOffset)
+		local offsetX = coordOffset and coordOffset.X or 0
+		local px = rawX + offsetX
+		local trackLeft = sizeSliderTrack.AbsolutePosition.X
+		local trackWidth = sizeSliderTrack.AbsoluteSize.X
+		if trackWidth <= 0 then
+			return
+		end
+		local alpha = math.clamp((px - trackLeft) / trackWidth, 0, 1)
+		local newSize = MIN_LOCK_BUTTON_SIZE + alpha * (MAX_LOCK_BUTTON_SIZE - MIN_LOCK_BUTTON_SIZE)
+		setLockButtonSize(newSize)
+	end
+
+	addConnection(sizeSliderTrack.InputBegan:Connect(function(input)
+		local isPointer = (input.UserInputType == Enum.UserInputType.MouseButton1)
+			or (input.UserInputType == Enum.UserInputType.Touch)
+		if not isPointer then
+			return
+		end
+		if activeSliderInput ~= nil then
+			if isActiveInputEnded(activeSliderInput) then
+				activeSliderInput = nil
+				activeSliderOffset = nil
+			else
+				return
+			end
+		end
+		local coordOffset = resolveInputCoordOffset(sizeSliderTrack, input)
+		if not isPointInsideGui(sizeSliderTrack, input.Position, false, coordOffset) then
+			return
+		end
+		activeSliderInput = input
+		activeSliderOffset = coordOffset
+		applySliderFromRawX(input.Position.X, activeSliderOffset)
+	end))
+
+	addConnection(UserInputService.InputChanged:Connect(function(input)
+		if not activeSliderInput then
+			return
+		end
+		if activeSliderInput.UserInputType == Enum.UserInputType.Touch and isActiveInputEnded(activeSliderInput) then
+			activeSliderInput = nil
+			activeSliderOffset = nil
+			return
+		end
+		local isSameTouch = (activeSliderInput.UserInputType == Enum.UserInputType.Touch and input == activeSliderInput)
+		local isMouseMove = (activeSliderInput.UserInputType == Enum.UserInputType.MouseButton1 and input.UserInputType == Enum.UserInputType.MouseMovement)
+		if not isSameTouch and not isMouseMove then
+			return
+		end
+		applySliderFromRawX(input.Position.X, activeSliderOffset)
+	end))
+
+	addConnection(sizeSliderTrack.InputEnded:Connect(function(input)
+		if not activeSliderInput then
+			return
+		end
+		if input.UserInputState == Enum.UserInputState.Change then
+			return
+		end
+		if input == activeSliderInput or (input.UserInputType == activeSliderInput.UserInputType and isActiveInputEnded(activeSliderInput)) then
+			activeSliderInput = nil
+			activeSliderOffset = nil
+		end
+	end))
+
+	addConnection(UserInputService.InputEnded:Connect(function(input)
+		if not activeSliderInput then
+			return
+		end
+		if input == activeSliderInput or (input.UserInputType == activeSliderInput.UserInputType and isActiveInputEnded(activeSliderInput)) then
+			activeSliderInput = nil
+			activeSliderOffset = nil
+		end
+	end))
+end
+
+addConnection(sizeMinusButton.Activated:Connect(function()
+	setLockButtonSize(state.lockButtonSize - LOCK_BUTTON_SIZE_STEP)
+end))
+
+addConnection(sizePlusButton.Activated:Connect(function()
+	setLockButtonSize(state.lockButtonSize + LOCK_BUTTON_SIZE_STEP)
+end))
+
+addConnection(closeButton.Activated:Connect(function()
+	-- Đóng UI KHÔNG làm thay đổi trạng thái Lock On
+	state.isUIOpen = false
+	mainPanel.Visible = false
+end))
+
+addConnection(lockUIButton.Activated:Connect(function()
+	state.lockUI = not state.lockUI
+	updateLockButtonsUI()
+end))
+
+addConnection(lockCircleButton.Activated:Connect(function()
+	state.lockCircleButton = not state.lockCircleButton
+	updateLockButtonsUI()
+end))
+
+addConnection(showLockSwitch.Activated:Connect(function()
+	state.showLockButton = not state.showLockButton
+	lockOnButton.Visible = state.showLockButton
+	if state.showLockButton then
+		showLockSwitch.BackgroundColor3 = Color3.fromRGB(30, 88, 66)
+		showLockSwitch.Text = "Nút Lock On: ĐANG HIỆN"
+	else
+		showLockSwitch.BackgroundColor3 = Color3.fromRGB(68, 50, 56)
+		showLockSwitch.Text = "Nút Lock On: ĐANG ẨN"
+	end
+end))
+
+addConnection(modeSwitchButton.Activated:Connect(function()
+	local nextMode = (state.lockMode == 1) and 2 or 1
+	setLockMode(nextMode)
+end))
+
+addConnection(searchBox:GetPropertyChangedSignal("Text"):Connect(function()
+	state.searchQuery = searchBox.Text
+	clearSearchButton.Visible = (state.searchQuery ~= "")
+	renderPlayerList()
+end))
+
+addConnection(clearSearchButton.Activated:Connect(function()
+	searchBox.Text = ""
+end))
+
+addConnection(applyButton.Activated:Connect(function()
+	local selectedUid = state.pendingSelectedUserId
+	if not selectedUid then
+		showToast("Hãy chọn một người chơi trong danh sách!", Color3.fromRGB(255, 180, 70))
+		return
+	end
+
+	local targetPlayer = Players:GetPlayerByUserId(selectedUid)
+	if not targetPlayer then
+		showToast("Người chơi này không còn trong server!", Color3.fromRGB(255, 95, 95))
+		syncServerPlayers()
+		return
+	end
+
+	state.appliedTargetUserId = selectedUid
+	state.appliedTargetLabel = formatPlayerLabel(targetPlayer.Name, targetPlayer.DisplayName)
+	updateAppliedTargetUI()
+	renderPlayerList()
+	if state.lockMode == 1 and state.isLockedOn then
+		syncTargetHighlight()
+		applyHardLockCamera()
+	end
+	showToast("Đã áp dụng: " .. state.appliedTargetLabel, Color3.fromRGB(70, 210, 145))
+end))
+
+-- ============================================================================
+-- SỰ KIỆN SERVER & VÒNG LẶP CẬP NHẬT 5 GIÂY
+-- ============================================================================
+addConnection(Players.PlayerAdded:Connect(function(player)
+	if player == localPlayer then
+		return
+	end
+	playerCache[player.UserId] = {
+		userId = player.UserId,
+		name = player.Name,
+		displayName = player.DisplayName,
+	}
+	renderPlayerList()
+end))
+
+addConnection(Players.PlayerRemoving:Connect(function(player)
+	local uid = player.UserId
+	local removedLabel = formatPlayerLabel(player.Name, player.DisplayName)
+
+	playerCache[uid] = nil
+	if state.pendingSelectedUserId == uid then
+		state.pendingSelectedUserId = nil
+	end
+
+	local handledLeave = false
+	if state.appliedTargetUserId == uid then
+		if state.lockMode == 1 then
+			handleTargetLeftServer(removedLabel)
+			handledLeave = true
+		else
+			state.appliedTargetUserId = nil
+			state.appliedTargetLabel = nil
+		end
+	end
+
+	if state.lockMode == 2 and state.autoTargetUserId == uid then
+		handleAutoTargetLeftServer(removedLabel)
+		handledLeave = true
+	end
+
+	if not handledLeave then
+		renderPlayerList()
+	end
+end))
+
+-- Chỉ một vòng lặp cập nhật danh sách mỗi 5 giây
+refreshThread = task.spawn(function()
+	while not state.isDestroyed do
+		task.wait(REFRESH_INTERVAL)
+		if state.isDestroyed then
+			break
+		end
+		syncServerPlayers()
+	end
+end)
+
+-- ============================================================================
+-- DỌN DẸP TÀI NGUYÊN KHI SCRIPT / UI BỊ HỦY
+-- ============================================================================
+cleanup = function()
+	if state.isDestroyed then
+		return
+	end
+	state.isDestroyed = true
+	state.isLockedOn = false
+	state.autoTargetUserId = nil
+	state.autoTargetLabel = nil
+	mode2CurrentDir = nil
+	clearTargetHighlight()
+	unbindCameraLock()
+
+	if refreshThread then
+		pcall(task.cancel, refreshThread)
+		refreshThread = nil
+	end
+
+	clearRowConnections()
+	for i = #connections, 1, -1 do
+		local conn = connections[i]
+		if conn and conn.Connected then
+			conn:Disconnect()
+		end
+		connections[i] = nil
+	end
+end
+
+addConnection(screenGui.Destroying:Connect(cleanup))
+
+-- Khởi tạo dữ liệu ban đầu
+updateLockButtonsUI()
+updateModeSwitchUI()
+updateLockOnButtonVisual()
+updateSizeSliderVisual()
+syncServerPlayers()
