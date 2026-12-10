@@ -18,7 +18,7 @@ local DEFAULT_LOCK_BUTTON_SIZE = 75
 local MIN_LOCK_BUTTON_SIZE = 45
 local MAX_LOCK_BUTTON_SIZE = 130
 local LOCK_BUTTON_SIZE_STEP = 5
-local MODE2_SMOOTH_SPEED = 16
+local MODE2_SMOOTH_SPEED = 5
 
 -- Trạng thái hệ thống
 local state = {
